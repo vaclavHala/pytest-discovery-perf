@@ -1,0 +1,491 @@
+<?xml version="1.0" standalone="no"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg version="1.1" width="1200" height="794" onload="init(evt)" viewBox="0 0 1200 794" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno"><!--Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples.--><!--NOTES: --><defs><linearGradient id="background" y1="0" y2="1" x1="0" x2="0"><stop stop-color="#eeeeee" offset="5%"/><stop stop-color="#eeeeb0" offset="95%"/></linearGradient></defs><style type="text/css">
+text { font-family:monospace; font-size:12px }
+#title { text-anchor:middle; font-size:17px; }
+#matched { text-anchor:end; }
+#search { text-anchor:end; opacity:0.1; cursor:pointer; }
+#search:hover, #search.show { opacity:1; }
+#subtitle { text-anchor:middle; font-color:rgb(160,160,160); }
+#unzoom { cursor:pointer; }
+#frames > *:hover { stroke:black; stroke-width:0.5; cursor:pointer; }
+.hide { display:none; }
+.parent { opacity:0.5; }
+</style><script type="text/ecmascript"><![CDATA[
+        var nametype = 'Function:';
+        var fontsize = 12;
+        var fontwidth = 0.59;
+        var xpad = 10;
+        var inverted = true;
+        var searchcolor = 'rgb(230,0,230)';
+        var fluiddrawing = true;
+        var truncate_text_right = false;
+    ]]><![CDATA["use strict";
+var details, searchbtn, unzoombtn, matchedtxt, svg, searching, frames, known_font_width;
+function init(evt) {
+    details = document.getElementById("details").firstChild;
+    searchbtn = document.getElementById("search");
+    unzoombtn = document.getElementById("unzoom");
+    matchedtxt = document.getElementById("matched");
+    svg = document.getElementsByTagName("svg")[0];
+    frames = document.getElementById("frames");
+    known_font_width = get_monospace_width(frames);
+    total_samples = parseInt(frames.attributes.total_samples.value);
+    searching = 0;
+
+    // Use GET parameters to restore a flamegraph's state.
+    var restore_state = function() {
+        var params = get_params();
+        if (params.x && params.y)
+            zoom(find_group(document.querySelector('[*|x="' + params.x + '"][y="' + params.y + '"]')));
+        if (params.s)
+            search(params.s);
+    };
+
+    if (fluiddrawing) {
+        // Make width dynamic so the SVG fits its parent's width.
+        svg.removeAttribute("width");
+        // Edge requires us to have a viewBox that gets updated with size changes.
+        var isEdge = /Edge\/\d./i.test(navigator.userAgent);
+        if (!isEdge) {
+            svg.removeAttribute("viewBox");
+        }
+        var update_for_width_change = function() {
+            if (isEdge) {
+                svg.attributes.viewBox.value = "0 0 " + svg.width.baseVal.value + " " + svg.height.baseVal.value;
+            }
+
+            // Keep consistent padding on left and right of frames container.
+            frames.attributes.width.value = svg.width.baseVal.value - xpad * 2;
+
+            // Text truncation needs to be adjusted for the current width.
+            update_text_for_elements(frames.children);
+
+            // Keep search elements at a fixed distance from right edge.
+            var svgWidth = svg.width.baseVal.value;
+            searchbtn.attributes.x.value = svgWidth - xpad;
+            matchedtxt.attributes.x.value = svgWidth - xpad;
+        };
+        window.addEventListener('resize', function() {
+            update_for_width_change();
+        });
+        // This needs to be done asynchronously for Safari to work.
+        setTimeout(function() {
+            unzoom();
+            update_for_width_change();
+            restore_state();
+        }, 0);
+    } else {
+        restore_state();
+    }
+}
+// event listeners
+window.addEventListener("click", function(e) {
+    var target = find_group(e.target);
+    if (target) {
+        if (target.nodeName == "a") {
+            if (e.ctrlKey === false) return;
+            e.preventDefault();
+        }
+        if (target.classList.contains("parent")) unzoom();
+        zoom(target);
+
+        // set parameters for zoom state
+        var el = target.querySelector("rect");
+        if (el && el.attributes && el.attributes.y && el.attributes["fg:x"]) {
+            var params = get_params()
+            params.x = el.attributes["fg:x"].value;
+            params.y = el.attributes.y.value;
+            history.replaceState(null, null, parse_params(params));
+        }
+    }
+    else if (e.target.id == "unzoom") {
+        unzoom();
+
+        // remove zoom state
+        var params = get_params();
+        if (params.x) delete params.x;
+        if (params.y) delete params.y;
+        history.replaceState(null, null, parse_params(params));
+    }
+    else if (e.target.id == "search") search_prompt();
+}, false)
+// mouse-over for info
+// show
+window.addEventListener("mouseover", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = nametype + " " + g_to_text(target);
+}, false)
+// clear
+window.addEventListener("mouseout", function(e) {
+    var target = find_group(e.target);
+    if (target) details.nodeValue = ' ';
+}, false)
+// ctrl-F for search
+window.addEventListener("keydown",function (e) {
+    if (e.keyCode === 114 || (e.ctrlKey && e.keyCode === 70)) {
+        e.preventDefault();
+        search_prompt();
+    }
+}, false)
+// functions
+function get_params() {
+    var params = {};
+    var paramsarr = window.location.search.substr(1).split('&');
+    for (var i = 0; i < paramsarr.length; ++i) {
+        var tmp = paramsarr[i].split("=");
+        if (!tmp[0] || !tmp[1]) continue;
+        params[tmp[0]]  = decodeURIComponent(tmp[1]);
+    }
+    return params;
+}
+function parse_params(params) {
+    var uri = "?";
+    for (var key in params) {
+        uri += key + '=' + encodeURIComponent(params[key]) + '&';
+    }
+    if (uri.slice(-1) == "&")
+        uri = uri.substring(0, uri.length - 1);
+    if (uri == '?')
+        uri = window.location.href.split('?')[0];
+    return uri;
+}
+function find_child(node, selector) {
+    var children = node.querySelectorAll(selector);
+    if (children.length) return children[0];
+    return;
+}
+function find_group(node) {
+    var parent = node.parentElement;
+    if (!parent) return;
+    if (parent.id == "frames") return node;
+    return find_group(parent);
+}
+function orig_save(e, attr, val) {
+    if (e.attributes["fg:orig_" + attr] != undefined) return;
+    if (e.attributes[attr] == undefined) return;
+    if (val == undefined) val = e.attributes[attr].value;
+    e.setAttribute("fg:orig_" + attr, val);
+}
+function orig_load(e, attr) {
+    if (e.attributes["fg:orig_"+attr] == undefined) return;
+    e.attributes[attr].value = e.attributes["fg:orig_" + attr].value;
+    e.removeAttribute("fg:orig_" + attr);
+}
+function g_to_text(e) {
+    var text = find_child(e, "title").firstChild.nodeValue;
+    return (text)
+}
+function g_to_func(e) {
+    var func = g_to_text(e);
+    // if there's any manipulation we want to do to the function
+    // name before it's searched, do it here before returning.
+    return (func);
+}
+function get_monospace_width(frames) {
+    // Given the id="frames" element, return the width of text characters if
+    // this is a monospace font, otherwise return 0.
+    text = find_child(frames.children[0], "text");
+    originalContent = text.textContent;
+    text.textContent = "!";
+    bangWidth = text.getComputedTextLength();
+    text.textContent = "W";
+    wWidth = text.getComputedTextLength();
+    text.textContent = originalContent;
+    if (bangWidth === wWidth) {
+        return bangWidth;
+    } else {
+        return 0;
+    }
+}
+function update_text_for_elements(elements) {
+    // In order to render quickly in the browser, you want to do one pass of
+    // reading attributes, and one pass of mutating attributes. See
+    // https://web.dev/avoid-large-complex-layouts-and-layout-thrashing/ for details.
+
+    // Fall back to inefficient calculation, if we're variable-width font.
+    // TODO This should be optimized somehow too.
+    if (known_font_width === 0) {
+        for (var i = 0; i < elements.length; i++) {
+            update_text(elements[i]);
+        }
+        return;
+    }
+
+    var textElemNewAttributes = [];
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var r = find_child(e, "rect");
+        var t = find_child(e, "text");
+        var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+        var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+        var newX = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+        // Smaller than this size won't fit anything
+        if (w < 2 * known_font_width) {
+            textElemNewAttributes.push([newX, ""]);
+            continue;
+        }
+
+        // Fit in full text width
+        if (txt.length * known_font_width < w) {
+            textElemNewAttributes.push([newX, txt]);
+            continue;
+        }
+
+        var substringLength = Math.floor(w / known_font_width) - 2;
+        if (truncate_text_right) {
+            // Truncate the right side of the text.
+            textElemNewAttributes.push([newX, txt.substring(0, substringLength) + ".."]);
+            continue;
+        } else {
+            // Truncate the left side of the text.
+            textElemNewAttributes.push([newX, ".." + txt.substring(txt.length - substringLength, txt.length)]);
+            continue;
+        }
+    }
+
+    console.assert(textElemNewAttributes.length === elements.length, "Resize failed, please file a bug at https://github.com/jonhoo/inferno/");
+
+    // Now that we know new textContent, set it all in one go so we don't refresh a bazillion times.
+    for (var i = 0; i < elements.length; i++) {
+        var e = elements[i];
+        var values = textElemNewAttributes[i];
+        var t = find_child(e, "text");
+        t.attributes.x.value = values[0];
+        t.textContent = values[1];
+    }
+}
+
+function update_text(e) {
+    var r = find_child(e, "rect");
+    var t = find_child(e, "text");
+    var w = parseFloat(r.attributes.width.value) * frames.attributes.width.value / 100 - 3;
+    var txt = find_child(e, "title").textContent.replace(/\([^(]*\)$/,"");
+    t.attributes.x.value = format_percent((parseFloat(r.attributes.x.value) + (100 * 3 / frames.attributes.width.value)));
+
+    // Smaller than this size won't fit anything
+    if (w < 2 * fontsize * fontwidth) {
+        t.textContent = "";
+        return;
+    }
+    t.textContent = txt;
+    // Fit in full text width
+    if (t.getComputedTextLength() < w)
+        return;
+    if (truncate_text_right) {
+        // Truncate the right side of the text.
+        for (var x = txt.length - 2; x > 0; x--) {
+            if (t.getSubStringLength(0, x + 2) <= w) {
+                t.textContent = txt.substring(0, x) + "..";
+                return;
+            }
+        }
+    } else {
+        // Truncate the left side of the text.
+        for (var x = 2; x < txt.length; x++) {
+            if (t.getSubStringLength(x - 2, txt.length) <= w) {
+                t.textContent = ".." + txt.substring(x, txt.length);
+                return;
+            }
+        }
+    }
+    t.textContent = "";
+}
+// zoom
+function zoom_reset(e) {
+    if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * parseInt(e.attributes["fg:x"].value) / total_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / total_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_reset(c[i]);
+    }
+}
+function zoom_child(e, x, zoomed_width_samples) {
+    if (e.tagName == "text") {
+        var parent_x = parseFloat(find_child(e.parentNode, "rect[x]").attributes.x.value);
+        e.attributes.x.value = format_percent(parent_x + (100 * 3 / frames.attributes.width.value));
+    } else if (e.tagName == "rect") {
+        e.attributes.x.value = format_percent(100 * (parseInt(e.attributes["fg:x"].value) - x) / zoomed_width_samples);
+        e.attributes.width.value = format_percent(100 * parseInt(e.attributes["fg:w"].value) / zoomed_width_samples);
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_child(c[i], x, zoomed_width_samples);
+    }
+}
+function zoom_parent(e) {
+    if (e.attributes) {
+        if (e.attributes.x != undefined) {
+            e.attributes.x.value = "0.0%";
+        }
+        if (e.attributes.width != undefined) {
+            e.attributes.width.value = "100.0%";
+        }
+    }
+    if (e.childNodes == undefined) return;
+    for(var i = 0, c = e.childNodes; i < c.length; i++) {
+        zoom_parent(c[i]);
+    }
+}
+function zoom(node) {
+    var attr = find_child(node, "rect").attributes;
+    var width = parseInt(attr["fg:w"].value);
+    var xmin = parseInt(attr["fg:x"].value);
+    var xmax = xmin + width;
+    var ymin = parseFloat(attr.y.value);
+    unzoombtn.classList.remove("hide");
+    var el = frames.children;
+    var to_update_text = [];
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        var a = find_child(e, "rect").attributes;
+        var ex = parseInt(a["fg:x"].value);
+        var ew = parseInt(a["fg:w"].value);
+        // Is it an ancestor
+        if (!inverted) {
+            var upstack = parseFloat(a.y.value) > ymin;
+        } else {
+            var upstack = parseFloat(a.y.value) < ymin;
+        }
+        if (upstack) {
+            // Direct ancestor
+            if (ex <= xmin && (ex+ew) >= xmax) {
+                e.classList.add("parent");
+                zoom_parent(e);
+                to_update_text.push(e);
+            }
+            // not in current path
+            else
+                e.classList.add("hide");
+        }
+        // Children maybe
+        else {
+            // no common path
+            if (ex < xmin || ex >= xmax) {
+                e.classList.add("hide");
+            }
+            else {
+                zoom_child(e, xmin, width);
+                to_update_text.push(e);
+            }
+        }
+    }
+    update_text_for_elements(to_update_text);
+}
+function unzoom() {
+    unzoombtn.classList.add("hide");
+    var el = frames.children;
+    for(var i = 0; i < el.length; i++) {
+        el[i].classList.remove("parent");
+        el[i].classList.remove("hide");
+        zoom_reset(el[i]);
+    }
+    update_text_for_elements(el);
+}
+// search
+function reset_search() {
+    var el = document.querySelectorAll("#frames rect");
+    for (var i = 0; i < el.length; i++) {
+        orig_load(el[i], "fill")
+    }
+    var params = get_params();
+    delete params.s;
+    history.replaceState(null, null, parse_params(params));
+}
+function search_prompt() {
+    if (!searching) {
+        var term = prompt("Enter a search term (regexp " +
+            "allowed, eg: ^ext4_)", "");
+        if (term != null) {
+            search(term)
+        }
+    } else {
+        reset_search();
+        searching = 0;
+        searchbtn.classList.remove("show");
+        searchbtn.firstChild.nodeValue = "Search"
+        matchedtxt.classList.add("hide");
+        matchedtxt.firstChild.nodeValue = ""
+    }
+}
+function search(term) {
+    var re = new RegExp(term);
+    var el = frames.children;
+    var matches = new Object();
+    var maxwidth = 0;
+    for (var i = 0; i < el.length; i++) {
+        var e = el[i];
+        // Skip over frames which are either not visible, or below the zoomed-to frame
+        if (e.classList.contains("hide") || e.classList.contains("parent")) {
+            continue;
+        }
+        var func = g_to_func(e);
+        var rect = find_child(e, "rect");
+        if (func == null || rect == null)
+            continue;
+        // Save max width. Only works as we have a root frame
+        var w = parseInt(rect.attributes["fg:w"].value);
+        if (w > maxwidth)
+            maxwidth = w;
+        if (func.match(re)) {
+            // highlight
+            var x = parseInt(rect.attributes["fg:x"].value);
+            orig_save(rect, "fill");
+            rect.attributes.fill.value = searchcolor;
+            // remember matches
+            if (matches[x] == undefined) {
+                matches[x] = w;
+            } else {
+                if (w > matches[x]) {
+                    // overwrite with parent
+                    matches[x] = w;
+                }
+            }
+            searching = 1;
+        }
+    }
+    if (!searching)
+        return;
+    var params = get_params();
+    params.s = term;
+    history.replaceState(null, null, parse_params(params));
+
+    searchbtn.classList.add("show");
+    searchbtn.firstChild.nodeValue = "Reset Search";
+    // calculate percent matched, excluding vertical overlap
+    var count = 0;
+    var lastx = -1;
+    var lastw = 0;
+    var keys = Array();
+    for (k in matches) {
+        if (matches.hasOwnProperty(k))
+            keys.push(k);
+    }
+    // sort the matched frames by their x location
+    // ascending, then width descending
+    keys.sort(function(a, b){
+        return a - b;
+    });
+    // Step through frames saving only the biggest bottom-up frames
+    // thanks to the sort order. This relies on the tree property
+    // where children are always smaller than their parents.
+    for (var k in keys) {
+        var x = parseInt(keys[k]);
+        var w = matches[keys[k]];
+        if (x >= lastx + lastw) {
+            count += w;
+            lastx = x;
+            lastw = w;
+        }
+    }
+    // display matched percent
+    matchedtxt.classList.remove("hide");
+    var pct = 100 * count / maxwidth;
+    if (pct != 100) pct = pct.toFixed(1);
+    matchedtxt.firstChild.nodeValue = "Matched: " + pct + "%";
+}
+function format_percent(n) {
+    return n.toFixed(4) + "%";
+}
+]]></script><rect x="0" y="0" width="100%" height="794" fill="url(#background)"/><text id="title" fill="rgb(0,0,0)" x="50.0000%" y="24.00">/home/hala/.pyenv/versions/3.12.3/bin/py-spy record -o spy.svg -- .venv/bin/python -m pytest -p vscode_pytest --collect-only tests</text><text id="details" fill="rgb(0,0,0)" x="10" y="40.00"> </text><text id="unzoom" class="hide" fill="rgb(0,0,0)" x="10" y="24.00">Reset Zoom</text><text id="search" fill="rgb(0,0,0)" x="1190" y="24.00">Search</text><text id="matched" fill="rgb(0,0,0)" x="1190" y="783.00"> </text><svg id="frames" x="10" width="1180" total_samples="3763"><g><title>&lt;module&gt; (_pytest/_code/code.py:37) (5 samples, 0.13%)</title><rect x="0.0266%" y="388" width="0.1329%" height="15" fill="rgb(227,0,7)" fg:x="1" fg:w="5"/><text x="0.2766%" y="398.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1007) (5 samples, 0.13%)</title><rect x="0.0266%" y="404" width="0.1329%" height="15" fill="rgb(217,0,24)" fg:x="1" fg:w="5"/><text x="0.2766%" y="414.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:986) (5 samples, 0.13%)</title><rect x="0.0266%" y="420" width="0.1329%" height="15" fill="rgb(221,193,54)" fg:x="1" fg:w="5"/><text x="0.2766%" y="430.50"></text></g><g><title>_load_unlocked (&lt;frozen importlib._bootstrap&gt;:680) (5 samples, 0.13%)</title><rect x="0.0266%" y="436" width="0.1329%" height="15" fill="rgb(248,212,6)" fg:x="1" fg:w="5"/><text x="0.2766%" y="446.50"></text></g><g><title>exec_module (&lt;frozen importlib._bootstrap_external&gt;:850) (5 samples, 0.13%)</title><rect x="0.0266%" y="452" width="0.1329%" height="15" fill="rgb(208,68,35)" fg:x="1" fg:w="5"/><text x="0.2766%" y="462.50"></text></g><g><title>_call_with_frames_removed (&lt;frozen importlib._bootstrap&gt;:228) (5 samples, 0.13%)</title><rect x="0.0266%" y="468" width="0.1329%" height="15" fill="rgb(232,128,0)" fg:x="1" fg:w="5"/><text x="0.2766%" y="478.50"></text></g><g><title>&lt;module&gt; (pluggy/__init__.py:24) (5 samples, 0.13%)</title><rect x="0.0266%" y="484" width="0.1329%" height="15" fill="rgb(207,160,47)" fg:x="1" fg:w="5"/><text x="0.2766%" y="494.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1007) (5 samples, 0.13%)</title><rect x="0.0266%" y="500" width="0.1329%" height="15" fill="rgb(228,23,34)" fg:x="1" fg:w="5"/><text x="0.2766%" y="510.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:986) (4 samples, 0.11%)</title><rect x="0.0531%" y="516" width="0.1063%" height="15" fill="rgb(218,30,26)" fg:x="2" fg:w="4"/><text x="0.3031%" y="526.50"></text></g><g><title>_load_unlocked (&lt;frozen importlib._bootstrap&gt;:680) (4 samples, 0.11%)</title><rect x="0.0531%" y="532" width="0.1063%" height="15" fill="rgb(220,122,19)" fg:x="2" fg:w="4"/><text x="0.3031%" y="542.50"></text></g><g><title>exec_module (&lt;frozen importlib._bootstrap_external&gt;:850) (4 samples, 0.11%)</title><rect x="0.0531%" y="548" width="0.1063%" height="15" fill="rgb(250,228,42)" fg:x="2" fg:w="4"/><text x="0.3031%" y="558.50"></text></g><g><title>_call_with_frames_removed (&lt;frozen importlib._bootstrap&gt;:228) (4 samples, 0.11%)</title><rect x="0.0531%" y="564" width="0.1063%" height="15" fill="rgb(240,193,28)" fg:x="2" fg:w="4"/><text x="0.3031%" y="574.50"></text></g><g><title>_run_module_as_main (runpy.py:188) (9 samples, 0.24%)</title><rect x="0.0000%" y="68" width="0.2392%" height="15" fill="rgb(216,20,37)" fg:x="0" fg:w="9"/><text x="0.2500%" y="78.50"></text></g><g><title>_get_module_details (runpy.py:147) (9 samples, 0.24%)</title><rect x="0.0000%" y="84" width="0.2392%" height="15" fill="rgb(206,188,39)" fg:x="0" fg:w="9"/><text x="0.2500%" y="94.50"></text></g><g><title>_get_module_details (runpy.py:111) (9 samples, 0.24%)</title><rect x="0.0000%" y="100" width="0.2392%" height="15" fill="rgb(217,207,13)" fg:x="0" fg:w="9"/><text x="0.2500%" y="110.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1007) (9 samples, 0.24%)</title><rect x="0.0000%" y="116" width="0.2392%" height="15" fill="rgb(231,73,38)" fg:x="0" fg:w="9"/><text x="0.2500%" y="126.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:986) (9 samples, 0.24%)</title><rect x="0.0000%" y="132" width="0.2392%" height="15" fill="rgb(225,20,46)" fg:x="0" fg:w="9"/><text x="0.2500%" y="142.50"></text></g><g><title>_load_unlocked (&lt;frozen importlib._bootstrap&gt;:680) (9 samples, 0.24%)</title><rect x="0.0000%" y="148" width="0.2392%" height="15" fill="rgb(210,31,41)" fg:x="0" fg:w="9"/><text x="0.2500%" y="158.50"></text></g><g><title>exec_module (&lt;frozen importlib._bootstrap_external&gt;:850) (9 samples, 0.24%)</title><rect x="0.0000%" y="164" width="0.2392%" height="15" fill="rgb(221,200,47)" fg:x="0" fg:w="9"/><text x="0.2500%" y="174.50"></text></g><g><title>_call_with_frames_removed (&lt;frozen importlib._bootstrap&gt;:228) (9 samples, 0.24%)</title><rect x="0.0000%" y="180" width="0.2392%" height="15" fill="rgb(226,26,5)" fg:x="0" fg:w="9"/><text x="0.2500%" y="190.50"></text></g><g><title>&lt;module&gt; (pytest/__init__.py:8) (8 samples, 0.21%)</title><rect x="0.0266%" y="196" width="0.2126%" height="15" fill="rgb(249,33,26)" fg:x="1" fg:w="8"/><text x="0.2766%" y="206.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1007) (8 samples, 0.21%)</title><rect x="0.0266%" y="212" width="0.2126%" height="15" fill="rgb(235,183,28)" fg:x="1" fg:w="8"/><text x="0.2766%" y="222.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:986) (8 samples, 0.21%)</title><rect x="0.0266%" y="228" width="0.2126%" height="15" fill="rgb(221,5,38)" fg:x="1" fg:w="8"/><text x="0.2766%" y="238.50"></text></g><g><title>_load_unlocked (&lt;frozen importlib._bootstrap&gt;:680) (8 samples, 0.21%)</title><rect x="0.0266%" y="244" width="0.2126%" height="15" fill="rgb(247,18,42)" fg:x="1" fg:w="8"/><text x="0.2766%" y="254.50"></text></g><g><title>exec_module (&lt;frozen importlib._bootstrap_external&gt;:850) (8 samples, 0.21%)</title><rect x="0.0266%" y="260" width="0.2126%" height="15" fill="rgb(241,131,45)" fg:x="1" fg:w="8"/><text x="0.2766%" y="270.50"></text></g><g><title>_call_with_frames_removed (&lt;frozen importlib._bootstrap&gt;:228) (8 samples, 0.21%)</title><rect x="0.0266%" y="276" width="0.2126%" height="15" fill="rgb(249,31,29)" fg:x="1" fg:w="8"/><text x="0.2766%" y="286.50"></text></g><g><title>&lt;module&gt; (_pytest/_code/__init__.py:5) (8 samples, 0.21%)</title><rect x="0.0266%" y="292" width="0.2126%" height="15" fill="rgb(225,111,53)" fg:x="1" fg:w="8"/><text x="0.2766%" y="302.50"></text></g><g><title>_find_and_load (&lt;frozen importlib._bootstrap&gt;:1007) (8 samples, 0.21%)</title><rect x="0.0266%" y="308" width="0.2126%" height="15" fill="rgb(238,160,17)" fg:x="1" fg:w="8"/><text x="0.2766%" y="318.50"></text></g><g><title>_find_and_load_unlocked (&lt;frozen importlib._bootstrap&gt;:986) (8 samples, 0.21%)</title><rect x="0.0266%" y="324" width="0.2126%" height="15" fill="rgb(214,148,48)" fg:x="1" fg:w="8"/><text x="0.2766%" y="334.50"></text></g><g><title>_load_unlocked (&lt;frozen importlib._bootstrap&gt;:680) (8 samples, 0.21%)</title><rect x="0.0266%" y="340" width="0.2126%" height="15" fill="rgb(232,36,49)" fg:x="1" fg:w="8"/><text x="0.2766%" y="350.50"></text></g><g><title>exec_module (&lt;frozen importlib._bootstrap_external&gt;:850) (8 samples, 0.21%)</title><rect x="0.0266%" y="356" width="0.2126%" height="15" fill="rgb(209,103,24)" fg:x="1" fg:w="8"/><text x="0.2766%" y="366.50"></text></g><g><title>_call_with_frames_removed (&lt;frozen importlib._bootstrap&gt;:228) (8 samples, 0.21%)</title><rect x="0.0266%" y="372" width="0.2126%" height="15" fill="rgb(229,88,8)" fg:x="1" fg:w="8"/><text x="0.2766%" y="382.50"></text></g><g><title>main (_pytest/config/__init__.py:156) (5 samples, 0.13%)</title><rect x="0.2392%" y="132" width="0.1329%" height="15" fill="rgb(213,181,19)" fg:x="9" fg:w="5"/><text x="0.4892%" y="142.50"></text></g><g><title>parametrize (_pytest/python.py:1242) (5 samples, 0.13%)</title><rect x="0.4518%" y="660" width="0.1329%" height="15" fill="rgb(254,191,54)" fg:x="17" fg:w="5"/><text x="0.7018%" y="670.50"></text></g><g><title>_for_parametrize (_pytest/mark/structures.py:198) (5 samples, 0.13%)</title><rect x="0.4518%" y="676" width="0.1329%" height="15" fill="rgb(241,83,37)" fg:x="17" fg:w="5"/><text x="0.7018%" y="686.50"></text></g><g><title>_parse_parametrize_parameters (_pytest/mark/structures.py:184) (5 samples, 0.13%)</title><rect x="0.4518%" y="692" width="0.1329%" height="15" fill="rgb(233,36,39)" fg:x="17" fg:w="5"/><text x="0.7018%" y="702.50"></text></g><g><title>&lt;listcomp&gt; (_pytest/mark/structures.py:185) (5 samples, 0.13%)</title><rect x="0.4518%" y="708" width="0.1329%" height="15" fill="rgb(226,3,54)" fg:x="17" fg:w="5"/><text x="0.7018%" y="718.50"></text></g><g><title>extract_from (_pytest/mark/structures.py:156) (4 samples, 0.11%)</title><rect x="0.4783%" y="724" width="0.1063%" height="15" fill="rgb(245,192,40)" fg:x="18" fg:w="4"/><text x="0.7283%" y="734.50"></text></g><g><title>_idval (_pytest/python.py:955) (12 samples, 0.32%)</title><rect x="0.7972%" y="740" width="0.3189%" height="15" fill="rgb(238,167,29)" fg:x="30" fg:w="12"/><text x="1.0472%" y="750.50"></text></g><g><title>_idval_from_hook (_pytest/python.py:983) (11 samples, 0.29%)</title><rect x="0.8238%" y="756" width="0.2923%" height="15" fill="rgb(232,182,51)" fg:x="31" fg:w="11"/><text x="1.0738%" y="766.50"></text></g><g><title>_resolve_ids (_pytest/python.py:945) (23 samples, 0.61%)</title><rect x="0.5846%" y="708" width="0.6112%" height="15" fill="rgb(231,60,39)" fg:x="22" fg:w="23"/><text x="0.8346%" y="718.50"></text></g><g><title>&lt;genexpr&gt; (_pytest/python.py:946) (17 samples, 0.45%)</title><rect x="0.7441%" y="724" width="0.4518%" height="15" fill="rgb(208,69,12)" fg:x="28" fg:w="17"/><text x="0.9941%" y="734.50"></text></g><g><title>make_unique_parameterset_ids (_pytest/python.py:902) (24 samples, 0.64%)</title><rect x="0.5846%" y="692" width="0.6378%" height="15" fill="rgb(235,93,37)" fg:x="22" fg:w="24"/><text x="0.8346%" y="702.50"></text></g><g><title>parametrize (_pytest/python.py:1272) (25 samples, 0.66%)</title><rect x="0.5846%" y="660" width="0.6644%" height="15" fill="rgb(213,116,39)" fg:x="22" fg:w="25"/><text x="0.8346%" y="670.50"></text></g><g><title>_resolve_parameter_set_ids (_pytest/python.py:1393) (25 samples, 0.66%)</title><rect x="0.5846%" y="676" width="0.6644%" height="15" fill="rgb(222,207,29)" fg:x="22" fg:w="25"/><text x="0.8346%" y="686.50"></text></g><g><title>__init__ (&lt;string&gt;:3) (6 samples, 0.16%)</title><rect x="1.4616%" y="692" width="0.1594%" height="15" fill="rgb(206,96,30)" fg:x="55" fg:w="6"/><text x="1.7116%" y="702.50"></text></g><g><title>setmulti (_pytest/python.py:1090) (10 samples, 0.27%)</title><rect x="1.3819%" y="676" width="0.2657%" height="15" fill="rgb(218,138,4)" fg:x="52" fg:w="10"/><text x="1.6319%" y="686.50"></text></g><g><title>_genfunctions (_pytest/python.py:466) (49 samples, 1.30%)</title><rect x="0.3986%" y="580" width="1.3022%" height="15" fill="rgb(250,191,14)" fg:x="15" fg:w="49"/><text x="0.6486%" y="590.50"></text></g><g><title>call_extra (pluggy/_hooks.py:573) (49 samples, 1.30%)</title><rect x="0.3986%" y="596" width="1.3022%" height="15" fill="rgb(239,60,40)" fg:x="15" fg:w="49"/><text x="0.6486%" y="606.50"></text></g><g><title>_hookexec (pluggy/_manager.py:120) (49 samples, 1.30%)</title><rect x="0.3986%" y="612" width="1.3022%" height="15" fill="rgb(206,27,48)" fg:x="15" fg:w="49"/><text x="0.6486%" y="622.50"></text></g><g><title>_multicall (pluggy/_callers.py:121) (49 samples, 1.30%)</title><rect x="0.3986%" y="628" width="1.3022%" height="15" fill="rgb(225,35,8)" fg:x="15" fg:w="49"/><text x="0.6486%" y="638.50"></text></g><g><title>pytest_generate_tests (conftest.py:4) (49 samples, 1.30%)</title><rect x="0.3986%" y="644" width="1.3022%" height="15" fill="rgb(250,213,24)" fg:x="15" fg:w="49"/><text x="0.6486%" y="654.50"></text></g><g><title>parametrize (_pytest/python.py:1341) (17 samples, 0.45%)</title><rect x="1.2490%" y="660" width="0.4518%" height="15" fill="rgb(247,123,22)" fg:x="47" fg:w="17"/><text x="1.4990%" y="670.50"></text></g><g><title>__init__ (_pytest/nodes.py:676) (13 samples, 0.35%)</title><rect x="2.1791%" y="660" width="0.3455%" height="15" fill="rgb(231,138,38)" fg:x="82" fg:w="13"/><text x="2.4291%" y="670.50"></text></g><g><title>__init__ (_pytest/python.py:1582) (24 samples, 0.64%)</title><rect x="1.9665%" y="644" width="0.6378%" height="15" fill="rgb(231,145,46)" fg:x="74" fg:w="24"/><text x="2.2165%" y="654.50"></text></g><g><title>get_unpacked_marks (_pytest/mark/structures.py:437) (24 samples, 0.64%)</title><rect x="2.6043%" y="660" width="0.6378%" height="15" fill="rgb(251,118,11)" fg:x="98" fg:w="24"/><text x="2.8543%" y="670.50"></text></g><g><title>normalize_mark_list (_pytest/mark/structures.py:450) (22 samples, 0.58%)</title><rect x="2.6575%" y="676" width="0.5846%" height="15" fill="rgb(217,147,25)" fg:x="100" fg:w="22"/><text x="2.9075%" y="686.50"></text></g><g><title>instance (_pytest/python.py:1639) (6 samples, 0.16%)</title><rect x="3.2421%" y="692" width="0.1594%" height="15" fill="rgb(247,81,37)" fg:x="122" fg:w="6"/><text x="3.4921%" y="702.50"></text></g><g><title>_getobj (_pytest/python.py:1656) (9 samples, 0.24%)</title><rect x="3.2421%" y="676" width="0.2392%" height="15" fill="rgb(209,12,38)" fg:x="122" fg:w="9"/><text x="3.4921%" y="686.50"></text></g><g><title>obj (_pytest/python.py:280) (12 samples, 0.32%)</title><rect x="3.2421%" y="660" width="0.3189%" height="15" fill="rgb(227,1,9)" fg:x="122" fg:w="12"/><text x="3.4921%" y="670.50"></text></g><g><title>__init__ (_pytest/python.py:1599) (37 samples, 0.98%)</title><rect x="2.6043%" y="644" width="0.9833%" height="15" fill="rgb(248,47,43)" fg:x="98" fg:w="37"/><text x="2.8543%" y="654.50"></text></g><g><title>__init__ (_pytest/python.py:1609) (4 samples, 0.11%)</title><rect x="3.6407%" y="644" width="0.1063%" height="15" fill="rgb(221,10,30)" fg:x="137" fg:w="4"/><text x="3.8907%" y="654.50"></text></g><g><title>__init__ (_pytest/python.py:1610) (4 samples, 0.11%)</title><rect x="3.7470%" y="644" width="0.1063%" height="15" fill="rgb(210,229,1)" fg:x="141" fg:w="4"/><text x="3.9970%" y="654.50"></text></g><g><title>genitems (_pytest/main.py:974) (134 samples, 3.56%)</title><rect x="0.3986%" y="340" width="3.5610%" height="15" fill="rgb(222,148,37)" fg:x="15" fg:w="134"/><text x="0.6486%" y="350.50">geni..</text></g><g><title>_collect_one_node (_pytest/main.py:839) (134 samples, 3.56%)</title><rect x="0.3986%" y="356" width="3.5610%" height="15" fill="rgb(234,67,33)" fg:x="15" fg:w="134"/><text x="0.6486%" y="366.50">_col..</text></g><g><title>collect_one_node (_pytest/runner.py:567) (134 samples, 3.56%)</title><rect x="0.3986%" y="372" width="3.5610%" height="15" fill="rgb(247,98,35)" fg:x="15" fg:w="134"/><text x="0.6486%" y="382.50">coll..</text></g><g><title>__call__ (pluggy/_hooks.py:512) (134 samples, 3.56%)</title><rect x="0.3986%" y="388" width="3.5610%" height="15" fill="rgb(247,138,52)" fg:x="15" fg:w="134"/><text x="0.6486%" y="398.50">__ca..</text></g><g><title>_hookexec (pluggy/_manager.py:120) (134 samples, 3.56%)</title><rect x="0.3986%" y="404" width="3.5610%" height="15" fill="rgb(213,79,30)" fg:x="15" fg:w="134"/><text x="0.6486%" y="414.50">_hoo..</text></g><g><title>_multicall (pluggy/_callers.py:121) (134 samples, 3.56%)</title><rect x="0.3986%" y="420" width="3.5610%" height="15" fill="rgb(246,177,23)" fg:x="15" fg:w="134"/><text x="0.6486%" y="430.50">_mul..</text></g><g><title>pytest_make_collect_report (_pytest/runner.py:391) (134 samples, 3.56%)</title><rect x="0.3986%" y="436" width="3.5610%" height="15" fill="rgb(230,62,27)" fg:x="15" fg:w="134"/><text x="0.6486%" y="446.50">pyte..</text></g><g><title>from_call (_pytest/runner.py:344) (134 samples, 3.56%)</title><rect x="0.3986%" y="452" width="3.5610%" height="15" fill="rgb(216,154,8)" fg:x="15" fg:w="134"/><text x="0.6486%" y="462.50">from..</text></g><g><title>collect (_pytest/runner.py:389) (134 samples, 3.56%)</title><rect x="0.3986%" y="468" width="3.5610%" height="15" fill="rgb(244,35,45)" fg:x="15" fg:w="134"/><text x="0.6486%" y="478.50">coll..</text></g><g><title>collect (_pytest/python.py:557) (134 samples, 3.56%)</title><rect x="0.3986%" y="484" width="3.5610%" height="15" fill="rgb(251,115,12)" fg:x="15" fg:w="134"/><text x="0.6486%" y="494.50">coll..</text></g><g><title>collect (_pytest/python.py:423) (134 samples, 3.56%)</title><rect x="0.3986%" y="500" width="3.5610%" height="15" fill="rgb(240,54,50)" fg:x="15" fg:w="134"/><text x="0.6486%" y="510.50">coll..</text></g><g><title>__call__ (pluggy/_hooks.py:512) (134 samples, 3.56%)</title><rect x="0.3986%" y="516" width="3.5610%" height="15" fill="rgb(233,84,52)" fg:x="15" fg:w="134"/><text x="0.6486%" y="526.50">__ca..</text></g><g><title>_hookexec (pluggy/_manager.py:120) (134 samples, 3.56%)</title><rect x="0.3986%" y="532" width="3.5610%" height="15" fill="rgb(207,117,47)" fg:x="15" fg:w="134"/><text x="0.6486%" y="542.50">_hoo..</text></g><g><title>_multicall (pluggy/_callers.py:121) (134 samples, 3.56%)</title><rect x="0.3986%" y="548" width="3.5610%" height="15" fill="rgb(249,43,39)" fg:x="15" fg:w="134"/><text x="0.6486%" y="558.50">_mul..</text></g><g><title>pytest_pycollect_makeitem (_pytest/python.py:240) (134 samples, 3.56%)</title><rect x="0.3986%" y="564" width="3.5610%" height="15" fill="rgb(209,38,44)" fg:x="15" fg:w="134"/><text x="0.6486%" y="574.50">pyte..</text></g><g><title>_genfunctions (_pytest/python.py:481) (84 samples, 2.23%)</title><rect x="1.7273%" y="580" width="2.2323%" height="15" fill="rgb(236,212,23)" fg:x="65" fg:w="84"/><text x="1.9773%" y="590.50">_..</text></g><g><title>from_parent (_pytest/python.py:1625) (84 samples, 2.23%)</title><rect x="1.7273%" y="596" width="2.2323%" height="15" fill="rgb(242,79,21)" fg:x="65" fg:w="84"/><text x="1.9773%" y="606.50">f..</text></g><g><title>from_parent (_pytest/nodes.py:233) (79 samples, 2.10%)</title><rect x="1.8602%" y="612" width="2.0994%" height="15" fill="rgb(211,96,35)" fg:x="70" fg:w="79"/><text x="2.1102%" y="622.50">f..</text></g><g><title>_create (_pytest/nodes.py:110) (77 samples, 2.05%)</title><rect x="1.9134%" y="628" width="2.0462%" height="15" fill="rgb(253,215,40)" fg:x="72" fg:w="77"/><text x="2.1634%" y="638.50">_..</text></g><g><title>genitems (_pytest/main.py:966) (7 samples, 0.19%)</title><rect x="4.0128%" y="356" width="0.1860%" height="15" fill="rgb(211,81,21)" fg:x="151" fg:w="7"/><text x="4.2628%" y="366.50"></text></g><g><title>__call__ (pluggy/_hooks.py:512) (7 samples, 0.19%)</title><rect x="4.4379%" y="372" width="0.1860%" height="15" fill="rgb(208,190,38)" fg:x="167" fg:w="7"/><text x="4.6879%" y="382.50"></text></g><g><title>_hookexec (pluggy/_manager.py:120) (7 samples, 0.19%)</title><rect x="4.4379%" y="388" width="0.1860%" height="15" fill="rgb(235,213,38)" fg:x="167" fg:w="7"/><text x="4.6879%" y="398.50"></text></g><g><title>genitems (_pytest/main.py:979) (34 samples, 0.90%)</title><rect x="3.9596%" y="340" width="0.9035%" height="15" fill="rgb(237,122,38)" fg:x="149" fg:w="34"/><text x="4.2096%" y="350.50"></text></g><g><title>genitems (_pytest/main.py:967) (25 samples, 0.66%)</title><rect x="4.1988%" y="356" width="0.6644%" height="15" fill="rgb(244,218,35)" fg:x="158" fg:w="25"/><text x="4.4488%" y="366.50"></text></g><g><title>ihook (_pytest/nodes.py:238) (9 samples, 0.24%)</title><rect x="4.6240%" y="372" width="0.2392%" height="15" fill="rgb(240,68,47)" fg:x="174" fg:w="9"/><text x="4.8740%" y="382.50"></text></g><g><title>gethookproxy (_pytest/main.py:696) (7 samples, 0.19%)</title><rect x="4.6771%" y="388" width="0.1860%" height="15" fill="rgb(210,16,53)" fg:x="176" fg:w="7"/><text x="4.9271%" y="398.50"></text></g><g><title>perform_collect (_pytest/main.py:813) (170 samples, 4.52%)</title><rect x="0.3986%" y="308" width="4.5177%" height="15" fill="rgb(235,124,12)" fg:x="15" fg:w="170"/><text x="0.6486%" y="318.50">perfo..</text></g><g><title>genitems (_pytest/main.py:979) (170 samples, 4.52%)</title><rect x="0.3986%" y="324" width="4.5177%" height="15" fill="rgb(224,169,11)" fg:x="15" fg:w="170"/><text x="0.6486%" y="334.50">genit..</text></g><g><title>get_param_argkeys (_pytest/fixtures.py:199) (5 samples, 0.13%)</title><rect x="5.0226%" y="404" width="0.1329%" height="15" fill="rgb(250,166,2)" fg:x="189" fg:w="5"/><text x="5.2726%" y="414.50"></text></g><g><title>get_param_argkeys (_pytest/fixtures.py:216) (11 samples, 0.29%)</title><rect x="5.4212%" y="404" width="0.2923%" height="15" fill="rgb(242,216,29)" fg:x="204" fg:w="11"/><text x="5.6712%" y="414.50"></text></g><g><title>cls (_pytest/python.py:262) (10 samples, 0.27%)</title><rect x="5.4478%" y="420" width="0.2657%" height="15" fill="rgb(230,116,27)" fg:x="205" fg:w="10"/><text x="5.6978%" y="430.50"></text></g><g><title>getparent (_pytest/nodes.py:401) (9 samples, 0.24%)</title><rect x="5.4744%" y="436" width="0.2392%" height="15" fill="rgb(228,99,48)" fg:x="206" fg:w="9"/><text x="5.7244%" y="446.50"></text></g><g><title>__instancecheck__ (abc.py:119) (7 samples, 0.19%)</title><rect x="5.5275%" y="452" width="0.1860%" height="15" fill="rgb(253,11,6)" fg:x="208" fg:w="7"/><text x="5.7775%" y="462.50"></text></g><g><title>reorder_items (_pytest/fixtures.py:234) (42 samples, 1.12%)</title><rect x="4.9163%" y="388" width="1.1161%" height="15" fill="rgb(247,143,39)" fg:x="185" fg:w="42"/><text x="5.1663%" y="398.50"></text></g><g><title>get_param_argkeys (_pytest/fixtures.py:221) (10 samples, 0.27%)</title><rect x="5.7667%" y="404" width="0.2657%" height="15" fill="rgb(236,97,10)" fg:x="217" fg:w="10"/><text x="6.0167%" y="414.50"></text></g><g><title>_multicall (pluggy/_callers.py:121) (69 samples, 1.83%)</title><rect x="4.9163%" y="356" width="1.8336%" height="15" fill="rgb(233,208,19)" fg:x="185" fg:w="69"/><text x="5.1663%" y="366.50">_..</text></g><g><title>pytest_collection_modifyitems (_pytest/fixtures.py:1713) (69 samples, 1.83%)</title><rect x="4.9163%" y="372" width="1.8336%" height="15" fill="rgb(216,164,2)" fg:x="185" fg:w="69"/><text x="5.1663%" y="382.50">p..</text></g><g><title>reorder_items (_pytest/fixtures.py:242) (25 samples, 0.66%)</title><rect x="6.0856%" y="388" width="0.6644%" height="15" fill="rgb(220,129,5)" fg:x="229" fg:w="25"/><text x="6.3356%" y="398.50"></text></g><g><title>reorder_items_atscope (_pytest/fixtures.py:304) (17 samples, 0.45%)</title><rect x="6.2982%" y="404" width="0.4518%" height="15" fill="rgb(242,17,10)" fg:x="237" fg:w="17"/><text x="6.5482%" y="414.50"></text></g><g><title>reorder_items_atscope (_pytest/fixtures.py:304) (13 samples, 0.35%)</title><rect x="6.4045%" y="420" width="0.3455%" height="15" fill="rgb(242,107,0)" fg:x="241" fg:w="13"/><text x="6.6545%" y="430.50"></text></g><g><title>reorder_items_atscope (_pytest/fixtures.py:304) (5 samples, 0.13%)</title><rect x="6.6171%" y="436" width="0.1329%" height="15" fill="rgb(251,28,31)" fg:x="249" fg:w="5"/><text x="6.8671%" y="446.50"></text></g><g><title>perform_collect (_pytest/main.py:816) (70 samples, 1.86%)</title><rect x="4.9163%" y="308" width="1.8602%" height="15" fill="rgb(233,223,10)" fg:x="185" fg:w="70"/><text x="5.1663%" y="318.50">p..</text></g><g><title>__call__ (pluggy/_hooks.py:512) (70 samples, 1.86%)</title><rect x="4.9163%" y="324" width="1.8602%" height="15" fill="rgb(215,21,27)" fg:x="185" fg:w="70"/><text x="5.1663%" y="334.50">_..</text></g><g><title>_hookexec (pluggy/_manager.py:120) (70 samples, 1.86%)</title><rect x="4.9163%" y="340" width="1.8602%" height="15" fill="rgb(232,23,21)" fg:x="185" fg:w="70"/><text x="5.1663%" y="350.50">_..</text></g><g><title>_printcollecteditems (_pytest/terminal.py:916) (9 samples, 0.24%)</title><rect x="6.7765%" y="388" width="0.2392%" height="15" fill="rgb(244,5,23)" fg:x="255" fg:w="9"/><text x="7.0265%" y="398.50"></text></g><g><title>listchain (_pytest/nodes.py:312) (4 samples, 0.11%)</title><rect x="6.9094%" y="404" width="0.1063%" height="15" fill="rgb(226,81,46)" fg:x="260" fg:w="4"/><text x="7.1594%" y="414.50"></text></g><g><title>line (_pytest/_io/terminalwriter.py:180) (7 samples, 0.19%)</title><rect x="7.2283%" y="404" width="0.1860%" height="15" fill="rgb(247,70,30)" fg:x="272" fg:w="7"/><text x="7.4783%" y="414.50"></text></g><g><title>write (_pytest/_io/terminalwriter.py:162) (4 samples, 0.11%)</title><rect x="7.3080%" y="420" width="0.1063%" height="15" fill="rgb(212,68,19)" fg:x="275" fg:w="4"/><text x="7.5580%" y="430.50"></text></g><g><title>write (_pytest/_io/terminalwriter.py:162) (6 samples, 0.16%)</title><rect x="7.4940%" y="420" width="0.1594%" height="15" fill="rgb(240,187,13)" fg:x="282" fg:w="6"/><text x="7.7440%" y="430.50"></text></g><g><title>wrap_session (_pytest/main.py:289) (280 samples, 7.44%)</title><rect x="0.3720%" y="212" width="7.4409%" height="15" fill="rgb(223,113,26)" fg:x="14" fg:w="280"/><text x="0.6220%" y="222.50">wrap_sessi..</text></g><g><title>_main (_pytest/main.py:342) (280 samples, 7.44%)</title><rect x="0.3720%" y="228" width="7.4409%" height="15" fill="rgb(206,192,2)" fg:x="14" fg:w="280"/><text x="0.6220%" y="238.50">_main (_py..</text></g><g><title>__call__ (pluggy/_hooks.py:512) (280 samples, 7.44%)</title><rect x="0.3720%" y="244" width="7.4409%" height="15" fill="rgb(241,108,4)" fg:x="14" fg:w="280"/><text x="0.6220%" y="254.50">__call__ (..</text></g><g><title>_hookexec (pluggy/_manager.py:120) (280 samples, 7.44%)</title><rect x="0.3720%" y="260" width="7.4409%" height="15" fill="rgb(247,173,49)" fg:x="14" fg:w="280"/><text x="0.6220%" y="270.50">_hookexec ..</text></g><g><title>_multicall (pluggy/_callers.py:121) (280 samples, 7.44%)</title><rect x="0.3720%" y="276" width="7.4409%" height="15" fill="rgb(224,114,35)" fg:x="14" fg:w="280"/><text x="0.6220%" y="286.50">_multicall..</text></g><g><title>pytest_collection (_pytest/main.py:353) (280 samples, 7.44%)</title><rect x="0.3720%" y="292" width="7.4409%" height="15" fill="rgb(245,159,27)" fg:x="14" fg:w="280"/><text x="0.6220%" y="302.50">pytest_col..</text></g><g><title>perform_collect (_pytest/main.py:823) (39 samples, 1.04%)</title><rect x="6.7765%" y="308" width="1.0364%" height="15" fill="rgb(245,172,44)" fg:x="255" fg:w="39"/><text x="7.0265%" y="318.50"></text></g><g><title>__call__ (pluggy/_hooks.py:512) (39 samples, 1.04%)</title><rect x="6.7765%" y="324" width="1.0364%" height="15" fill="rgb(236,23,11)" fg:x="255" fg:w="39"/><text x="7.0265%" y="334.50"></text></g><g><title>_hookexec (pluggy/_manager.py:120) (39 samples, 1.04%)</title><rect x="6.7765%" y="340" width="1.0364%" height="15" fill="rgb(205,117,38)" fg:x="255" fg:w="39"/><text x="7.0265%" y="350.50"></text></g><g><title>_multicall (pluggy/_callers.py:121) (39 samples, 1.04%)</title><rect x="6.7765%" y="356" width="1.0364%" height="15" fill="rgb(237,72,25)" fg:x="255" fg:w="39"/><text x="7.0265%" y="366.50"></text></g><g><title>pytest_collection_finish (_pytest/terminal.py:894) (39 samples, 1.04%)</title><rect x="6.7765%" y="372" width="1.0364%" height="15" fill="rgb(244,70,9)" fg:x="255" fg:w="39"/><text x="7.0265%" y="382.50"></text></g><g><title>_printcollecteditems (_pytest/terminal.py:924) (28 samples, 0.74%)</title><rect x="7.0688%" y="388" width="0.7441%" height="15" fill="rgb(217,125,39)" fg:x="266" fg:w="28"/><text x="7.3188%" y="398.50"></text></g><g><title>line (_pytest/_io/terminalwriter.py:181) (15 samples, 0.40%)</title><rect x="7.4143%" y="404" width="0.3986%" height="15" fill="rgb(235,36,10)" fg:x="279" fg:w="15"/><text x="7.6643%" y="414.50"></text></g><g><title>write (_pytest/_io/terminalwriter.py:165) (6 samples, 0.16%)</title><rect x="7.6535%" y="420" width="0.1594%" height="15" fill="rgb(251,123,47)" fg:x="288" fg:w="6"/><text x="7.9035%" y="430.50"></text></g><g><title>__get__ (functools.py:989) (6 samples, 0.16%)</title><rect x="8.2115%" y="324" width="0.1594%" height="15" fill="rgb(221,13,13)" fg:x="309" fg:w="6"/><text x="8.4615%" y="334.50"></text></g><g><title>get_real_func (_pytest/compat.py:221) (14 samples, 0.37%)</title><rect x="8.5570%" y="388" width="0.3720%" height="15" fill="rgb(238,131,9)" fg:x="322" fg:w="14"/><text x="8.8070%" y="398.50"></text></g><g><title>getfslineno (_pytest/_code/code.py:1487) (16 samples, 0.43%)</title><rect x="8.5304%" y="372" width="0.4252%" height="15" fill="rgb(211,50,8)" fg:x="321" fg:w="16"/><text x="8.7804%" y="382.50"></text></g><g><title>getfslineno (_pytest/_code/code.py:1492) (10 samples, 0.27%)</title><rect x="8.9556%" y="372" width="0.2657%" height="15" fill="rgb(245,182,24)" fg:x="337" fg:w="10"/><text x="9.2056%" y="382.50"></text></g><g><title>from_function (_pytest/_code/code.py:71) (9 samples, 0.24%)</title><rect x="8.9822%" y="388" width="0.2392%" height="15" fill="rgb(242,14,37)" fg:x="338" fg:w="9"/><text x="9.2322%" y="398.50"></text></g><g><title>parse_parts (pathlib.py:75) (7 samples, 0.19%)</title><rect x="10.0983%" y="468" width="0.1860%" height="15" fill="rgb(246,228,12)" fg:x="380" fg:w="7"/><text x="10.3483%" y="478.50"></text></g><g><title>parse_parts (pathlib.py:79) (6 samples, 0.16%)</title><rect x="10.4438%" y="468" width="0.1594%" height="15" fill="rgb(213,55,15)" fg:x="393" fg:w="6"/><text x="10.6938%" y="478.50"></text></g><g><title>_from_parts (pathlib.py:707) (37 samples, 0.98%)</title><rect x="9.7263%" y="436" width="0.9833%" height="15" fill="rgb(209,9,3)" fg:x="366" fg:w="37"/><text x="9.9763%" y="446.50"></text></g><g><title>_parse_args (pathlib.py:700) (28 samples, 0.74%)</title><rect x="9.9655%" y="452" width="0.7441%" height="15" fill="rgb(230,59,30)" fg:x="375" fg:w="28"/><text x="10.2155%" y="462.50"></text></g><g><title>__new__ (pathlib.py:1082) (42 samples, 1.12%)</title><rect x="9.6200%" y="420" width="1.1161%" height="15" fill="rgb(209,121,21)" fg:x="362" fg:w="42"/><text x="9.8700%" y="430.50"></text></g><g><title>abspath (posixpath.py:376) (6 samples, 0.16%)</title><rect x="10.8424%" y="420" width="0.1594%" height="15" fill="rgb(220,109,13)" fg:x="408" fg:w="6"/><text x="11.0924%" y="430.50"></text></g><g><title>normpath (posixpath.py:356) (6 samples, 0.16%)</title><rect x="11.1613%" y="436" width="0.1594%" height="15" fill="rgb(232,18,1)" fg:x="420" fg:w="6"/><text x="11.4113%" y="446.50"></text></g><g><title>normpath (posixpath.py:359) (4 samples, 0.11%)</title><rect x="11.3739%" y="436" width="0.1063%" height="15" fill="rgb(215,41,42)" fg:x="428" fg:w="4"/><text x="11.6239%" y="446.50"></text></g><g><title>path (_pytest/_code/code.py:94) (82 samples, 2.18%)</title><rect x="9.4074%" y="388" width="2.1791%" height="15" fill="rgb(224,123,36)" fg:x="354" fg:w="82"/><text x="9.6574%" y="398.50">p..</text></g><g><title>absolutepath (_pytest/pathlib.py:1004) (82 samples, 2.18%)</title><rect x="9.4074%" y="404" width="2.1791%" height="15" fill="rgb(240,125,3)" fg:x="354" fg:w="82"/><text x="9.6574%" y="414.50">a..</text></g><g><title>abspath (posixpath.py:382) (22 samples, 0.58%)</title><rect x="11.0019%" y="420" width="0.5846%" height="15" fill="rgb(205,98,50)" fg:x="414" fg:w="22"/><text x="11.2519%" y="430.50"></text></g><g><title>__str__ (pathlib.py:746) (5 samples, 0.13%)</title><rect x="12.3306%" y="452" width="0.1329%" height="15" fill="rgb(205,185,37)" fg:x="464" fg:w="5"/><text x="12.5806%" y="462.50"></text></g><g><title>__str__ (pathlib.py:748) (7 samples, 0.19%)</title><rect x="12.4635%" y="452" width="0.1860%" height="15" fill="rgb(238,207,15)" fg:x="469" fg:w="7"/><text x="12.7135%" y="462.50"></text></g><g><title>_format_parsed_parts (pathlib.py:728) (4 samples, 0.11%)</title><rect x="12.5432%" y="468" width="0.1063%" height="15" fill="rgb(213,199,42)" fg:x="472" fg:w="4"/><text x="12.7932%" y="478.50"></text></g><g><title>getfslineno (_pytest/_code/code.py:1508) (130 samples, 3.45%)</title><rect x="9.2214%" y="372" width="3.4547%" height="15" fill="rgb(235,201,11)" fg:x="347" fg:w="130"/><text x="9.4714%" y="382.50">get..</text></g><g><title>path (_pytest/_code/code.py:96) (41 samples, 1.09%)</title><rect x="11.5865%" y="388" width="1.0896%" height="15" fill="rgb(207,46,11)" fg:x="436" fg:w="41"/><text x="11.8365%" y="398.50"></text></g><g><title>exists (pathlib.py:1424) (41 samples, 1.09%)</title><rect x="11.5865%" y="404" width="1.0896%" height="15" fill="rgb(241,35,35)" fg:x="436" fg:w="41"/><text x="11.8365%" y="414.50"></text></g><g><title>stat (pathlib.py:1232) (41 samples, 1.09%)</title><rect x="11.5865%" y="420" width="1.0896%" height="15" fill="rgb(243,32,47)" fg:x="436" fg:w="41"/><text x="11.8365%" y="430.50"></text></g><g><title>__fspath__ (pathlib.py:753) (14 samples, 0.37%)</title><rect x="12.3040%" y="436" width="0.3720%" height="15" fill="rgb(247,202,23)" fg:x="463" fg:w="14"/><text x="12.5540%" y="446.50"></text></g><g><title>reportinfo (_pytest/python.py:318) (159 samples, 4.23%)</title><rect x="8.4773%" y="356" width="4.2254%" height="15" fill="rgb(219,102,11)" fg:x="319" fg:w="159"/><text x="8.7273%" y="366.50">repor..</text></g><g><title>getmodpath (_pytest/python.py:307) (7 samples, 0.19%)</title><rect x="12.7824%" y="372" width="0.1860%" height="15" fill="rgb(243,110,44)" fg:x="481" fg:w="7"/><text x="13.0324%" y="382.50"></text></g><g><title>splitext (posixpath.py:125) (4 samples, 0.11%)</title><rect x="12.8621%" y="388" width="0.1063%" height="15" fill="rgb(222,74,54)" fg:x="484" fg:w="4"/><text x="13.1121%" y="398.50"></text></g><g><title>location (_pytest/nodes.py:768) (173 samples, 4.60%)</title><rect x="8.4507%" y="340" width="4.5974%" height="15" fill="rgb(216,99,12)" fg:x="318" fg:w="173"/><text x="8.7007%" y="350.50">locat..</text></g><g><title>reportinfo (_pytest/python.py:319) (13 samples, 0.35%)</title><rect x="12.7026%" y="356" width="0.3455%" height="15" fill="rgb(226,22,26)" fg:x="478" fg:w="13"/><text x="12.9526%" y="366.50"></text></g><g><title>_parse_args (pathlib.py:687) (5 samples, 0.13%)</title><rect x="13.2607%" y="404" width="0.1329%" height="15" fill="rgb(217,163,10)" fg:x="499" fg:w="5"/><text x="13.5107%" y="414.50"></text></g><g><title>parse_parts (pathlib.py:79) (5 samples, 0.13%)</title><rect x="13.8188%" y="420" width="0.1329%" height="15" fill="rgb(213,25,53)" fg:x="520" fg:w="5"/><text x="14.0688%" y="430.50"></text></g><g><title>__new__ (pathlib.py:1082) (31 samples, 0.82%)</title><rect x="13.1810%" y="372" width="0.8238%" height="15" fill="rgb(252,105,26)" fg:x="496" fg:w="31"/><text x="13.4310%" y="382.50"></text></g><g><title>_from_parts (pathlib.py:707) (30 samples, 0.80%)</title><rect x="13.2075%" y="388" width="0.7972%" height="15" fill="rgb(220,39,43)" fg:x="497" fg:w="30"/><text x="13.4575%" y="398.50"></text></g><g><title>_parse_args (pathlib.py:700) (19 samples, 0.50%)</title><rect x="13.4999%" y="404" width="0.5049%" height="15" fill="rgb(229,68,48)" fg:x="508" fg:w="19"/><text x="13.7499%" y="414.50"></text></g><g><title>abspath (posixpath.py:375) (6 samples, 0.16%)</title><rect x="14.1111%" y="372" width="0.1594%" height="15" fill="rgb(252,8,32)" fg:x="531" fg:w="6"/><text x="14.3611%" y="382.50"></text></g><g><title>__fspath__ (pathlib.py:753) (4 samples, 0.11%)</title><rect x="14.1642%" y="388" width="0.1063%" height="15" fill="rgb(223,20,43)" fg:x="533" fg:w="4"/><text x="14.4142%" y="398.50"></text></g><g><title>abspath (posixpath.py:376) (8 samples, 0.21%)</title><rect x="14.2705%" y="372" width="0.2126%" height="15" fill="rgb(229,81,49)" fg:x="537" fg:w="8"/><text x="14.5205%" y="382.50"></text></g><g><title>isabs (posixpath.py:64) (4 samples, 0.11%)</title><rect x="14.3768%" y="388" width="0.1063%" height="15" fill="rgb(236,28,36)" fg:x="541" fg:w="4"/><text x="14.6268%" y="398.50"></text></g><g><title>location (_pytest/nodes.py:769) (62 samples, 1.65%)</title><rect x="13.0481%" y="340" width="1.6476%" height="15" fill="rgb(249,185,26)" fg:x="491" fg:w="62"/><text x="13.2981%" y="350.50"></text></g><g><title>absolutepath (_pytest/pathlib.py:1004) (62 samples, 1.65%)</title><rect x="13.0481%" y="356" width="1.6476%" height="15" fill="rgb(249,174,33)" fg:x="491" fg:w="62"/><text x="13.2981%" y="366.50"></text></g><g><title>abspath (posixpath.py:382) (8 samples, 0.21%)</title><rect x="14.4831%" y="372" width="0.2126%" height="15" fill="rgb(233,201,37)" fg:x="545" fg:w="8"/><text x="14.7331%" y="382.50"></text></g><g><title>__eq__ (pathlib.py:787) (5 samples, 0.13%)</title><rect x="14.9615%" y="372" width="0.1329%" height="15" fill="rgb(221,78,26)" fg:x="563" fg:w="5"/><text x="15.2115%" y="382.50"></text></g><g><title>__hash__ (pathlib.py:793) (8 samples, 0.21%)</title><rect x="15.1209%" y="372" width="0.2126%" height="15" fill="rgb(250,127,30)" fg:x="569" fg:w="8"/><text x="15.3709%" y="382.50"></text></g><g><title>location (_pytest/nodes.py:770) (25 samples, 0.66%)</title><rect x="14.6957%" y="340" width="0.6644%" height="15" fill="rgb(230,49,44)" fg:x="553" fg:w="25"/><text x="14.9457%" y="350.50"></text></g><g><title>_node_location_to_relpath (_pytest/main.py:647) (17 samples, 0.45%)</title><rect x="14.9083%" y="356" width="0.4518%" height="15" fill="rgb(229,67,23)" fg:x="561" fg:w="17"/><text x="15.1583%" y="366.50"></text></g><g><title>__get__ (functools.py:993) (264 samples, 7.02%)</title><rect x="8.3710%" y="324" width="7.0157%" height="15" fill="rgb(249,83,47)" fg:x="315" fg:w="264"/><text x="8.6210%" y="334.50">__get__ (..</text></g><g><title>create_test_node (vscode_pytest/__init__.py:835) (283 samples, 7.52%)</title><rect x="7.8926%" y="308" width="7.5206%" height="15" fill="rgb(215,43,3)" fg:x="297" fg:w="283"/><text x="8.1426%" y="318.50">create_tes..</text></g><g><title>create_test_node (vscode_pytest/__init__.py:837) (10 samples, 0.27%)</title><rect x="15.4132%" y="308" width="0.2657%" height="15" fill="rgb(238,154,13)" fg:x="580" fg:w="10"/><text x="15.6632%" y="318.50"></text></g><g><title>build_test_tree (vscode_pytest/__init__.py:707) (302 samples, 8.03%)</title><rect x="7.8395%" y="292" width="8.0255%" height="15" fill="rgb(219,56,2)" fg:x="295" fg:w="302"/><text x="8.0895%" y="302.50">build_test_..</text></g><g><title>process_parameterized_test (vscode_pytest/__init__.py:648) (5 samples, 0.13%)</title><rect x="16.1042%" y="308" width="0.1329%" height="15" fill="rgb(233,0,4)" fg:x="606" fg:w="5"/><text x="16.3542%" y="318.50"></text></g><g><title>process_parameterized_test (vscode_pytest/__init__.py:667) (3,068 samples, 81.53%)</title><rect x="16.3168%" y="308" width="81.5307%" height="15" fill="rgb(235,30,7)" fg:x="614" fg:w="3068"/><text x="16.5668%" y="318.50">process_parameterized_test (vscode_pytest/__init__.py:667)</text></g><g><title>process_parameterized_test (vscode_pytest/__init__.py:668) (4 samples, 0.11%)</title><rect x="97.8475%" y="308" width="0.1063%" height="15" fill="rgb(250,79,13)" fg:x="3682" fg:w="4"/><text x="98.0975%" y="318.50"></text></g><g><title>process_parameterized_test (vscode_pytest/__init__.py:671) (16 samples, 0.43%)</title><rect x="97.9538%" y="308" width="0.4252%" height="15" fill="rgb(211,146,34)" fg:x="3686" fg:w="16"/><text x="98.2038%" y="318.50"></text></g><g><title>__instancecheck__ (abc.py:119) (5 samples, 0.13%)</title><rect x="98.2461%" y="324" width="0.1329%" height="15" fill="rgb(228,22,38)" fg:x="3697" fg:w="5"/><text x="98.4961%" y="334.50"></text></g><g><title>process_parameterized_test (vscode_pytest/__init__.py:673) (7 samples, 0.19%)</title><rect x="98.3790%" y="308" width="0.1860%" height="15" fill="rgb(235,168,5)" fg:x="3702" fg:w="7"/><text x="98.6290%" y="318.50"></text></g><g><title>process_parameterized_test (vscode_pytest/__init__.py:674) (5 samples, 0.13%)</title><rect x="98.5650%" y="308" width="0.1329%" height="15" fill="rgb(221,155,16)" fg:x="3709" fg:w="5"/><text x="98.8150%" y="318.50"></text></g><g><title>cached_fsdecode (vscode_pytest/__init__.py:984) (4 samples, 0.11%)</title><rect x="98.5915%" y="324" width="0.1063%" height="15" fill="rgb(215,215,53)" fg:x="3710" fg:w="4"/><text x="98.8415%" y="334.50"></text></g><g><title>build_test_tree (vscode_pytest/__init__.py:710) (3,118 samples, 82.86%)</title><rect x="15.8916%" y="292" width="82.8594%" height="15" fill="rgb(223,4,10)" fg:x="598" fg:w="3118"/><text x="16.1416%" y="302.50">build_test_tree (vscode_pytest/__init__.py:710)</text></g><g><title>pytest_sessionfinish (vscode_pytest/__init__.py:447) (3,428 samples, 91.10%)</title><rect x="7.8129%" y="276" width="91.0975%" height="15" fill="rgb(234,103,6)" fg:x="294" fg:w="3428"/><text x="8.0629%" y="286.50">pytest_sessionfinish (vscode_pytest/__init__.py:447)</text></g><g><title>wrap_session (_pytest/main.py:324) (3,440 samples, 91.42%)</title><rect x="7.8129%" y="212" width="91.4164%" height="15" fill="rgb(227,97,0)" fg:x="294" fg:w="3440"/><text x="8.0629%" y="222.50">wrap_session (_pytest/main.py:324)</text></g><g><title>__call__ (pluggy/_hooks.py:512) (3,440 samples, 91.42%)</title><rect x="7.8129%" y="228" width="91.4164%" height="15" fill="rgb(234,150,53)" fg:x="294" fg:w="3440"/><text x="8.0629%" y="238.50">__call__ (pluggy/_hooks.py:512)</text></g><g><title>_hookexec (pluggy/_manager.py:120) (3,440 samples, 91.42%)</title><rect x="7.8129%" y="244" width="91.4164%" height="15" fill="rgb(228,201,54)" fg:x="294" fg:w="3440"/><text x="8.0629%" y="254.50">_hookexec (pluggy/_manager.py:120)</text></g><g><title>_multicall (pluggy/_callers.py:121) (3,440 samples, 91.42%)</title><rect x="7.8129%" y="260" width="91.4164%" height="15" fill="rgb(222,22,37)" fg:x="294" fg:w="3440"/><text x="8.0629%" y="270.50">_multicall (pluggy/_callers.py:121)</text></g><g><title>pytest_sessionfinish (vscode_pytest/__init__.py:453) (12 samples, 0.32%)</title><rect x="98.9104%" y="276" width="0.3189%" height="15" fill="rgb(237,53,32)" fg:x="3722" fg:w="12"/><text x="99.1604%" y="286.50"></text></g><g><title>send_discovery_message (vscode_pytest/__init__.py:1095) (12 samples, 0.32%)</title><rect x="98.9104%" y="292" width="0.3189%" height="15" fill="rgb(233,25,53)" fg:x="3722" fg:w="12"/><text x="99.1604%" y="302.50"></text></g><g><title>send_message (vscode_pytest/__init__.py:1149) (12 samples, 0.32%)</title><rect x="98.9104%" y="308" width="0.3189%" height="15" fill="rgb(210,40,34)" fg:x="3722" fg:w="12"/><text x="99.1604%" y="318.50"></text></g><g><title>dumps (json/__init__.py:234) (12 samples, 0.32%)</title><rect x="98.9104%" y="324" width="0.3189%" height="15" fill="rgb(241,220,44)" fg:x="3722" fg:w="12"/><text x="99.1604%" y="334.50"></text></g><g><title>encode (json/encoder.py:199) (12 samples, 0.32%)</title><rect x="98.9104%" y="340" width="0.3189%" height="15" fill="rgb(235,28,35)" fg:x="3722" fg:w="12"/><text x="99.1604%" y="350.50"></text></g><g><title>iterencode (json/encoder.py:257) (12 samples, 0.32%)</title><rect x="98.9104%" y="356" width="0.3189%" height="15" fill="rgb(210,56,17)" fg:x="3722" fg:w="12"/><text x="99.1604%" y="366.50"></text></g><g><title>all (3,763 samples, 100%)</title><rect x="0.0000%" y="52" width="100.0000%" height="15" fill="rgb(224,130,29)" fg:x="0" fg:w="3763"/><text x="0.2500%" y="62.50"></text></g><g><title>_run_module_as_main (runpy.py:197) (3,754 samples, 99.76%)</title><rect x="0.2392%" y="68" width="99.7608%" height="15" fill="rgb(235,212,8)" fg:x="9" fg:w="3754"/><text x="0.4892%" y="78.50">_run_module_as_main (runpy.py:197)</text></g><g><title>_run_code (runpy.py:87) (3,754 samples, 99.76%)</title><rect x="0.2392%" y="84" width="99.7608%" height="15" fill="rgb(223,33,50)" fg:x="9" fg:w="3754"/><text x="0.4892%" y="94.50">_run_code (runpy.py:87)</text></g><g><title>&lt;module&gt; (pytest/__main__.py:9) (3,754 samples, 99.76%)</title><rect x="0.2392%" y="100" width="99.7608%" height="15" fill="rgb(219,149,13)" fg:x="9" fg:w="3754"/><text x="0.4892%" y="110.50">&lt;module&gt; (pytest/__main__.py:9)</text></g><g><title>console_main (_pytest/config/__init__.py:201) (3,754 samples, 99.76%)</title><rect x="0.2392%" y="116" width="99.7608%" height="15" fill="rgb(250,156,29)" fg:x="9" fg:w="3754"/><text x="0.4892%" y="126.50">console_main (_pytest/config/__init__.py:201)</text></g><g><title>main (_pytest/config/__init__.py:175) (3,749 samples, 99.63%)</title><rect x="0.3720%" y="132" width="99.6280%" height="15" fill="rgb(216,193,19)" fg:x="14" fg:w="3749"/><text x="0.6220%" y="142.50">main (_pytest/config/__init__.py:175)</text></g><g><title>__call__ (pluggy/_hooks.py:512) (3,749 samples, 99.63%)</title><rect x="0.3720%" y="148" width="99.6280%" height="15" fill="rgb(216,135,14)" fg:x="14" fg:w="3749"/><text x="0.6220%" y="158.50">__call__ (pluggy/_hooks.py:512)</text></g><g><title>_hookexec (pluggy/_manager.py:120) (3,749 samples, 99.63%)</title><rect x="0.3720%" y="164" width="99.6280%" height="15" fill="rgb(241,47,5)" fg:x="14" fg:w="3749"/><text x="0.6220%" y="174.50">_hookexec (pluggy/_manager.py:120)</text></g><g><title>_multicall (pluggy/_callers.py:121) (3,749 samples, 99.63%)</title><rect x="0.3720%" y="180" width="99.6280%" height="15" fill="rgb(233,42,35)" fg:x="14" fg:w="3749"/><text x="0.6220%" y="190.50">_multicall (pluggy/_callers.py:121)</text></g><g><title>pytest_cmdline_main (_pytest/main.py:336) (3,749 samples, 99.63%)</title><rect x="0.3720%" y="196" width="99.6280%" height="15" fill="rgb(231,13,6)" fg:x="14" fg:w="3749"/><text x="0.6220%" y="206.50">pytest_cmdline_main (_pytest/main.py:336)</text></g><g><title>wrap_session (_pytest/main.py:331) (29 samples, 0.77%)</title><rect x="99.2293%" y="212" width="0.7707%" height="15" fill="rgb(207,181,40)" fg:x="3734" fg:w="29"/><text x="99.4793%" y="222.50"></text></g><g><title>_ensure_unconfigure (_pytest/config/__init__.py:1131) (29 samples, 0.77%)</title><rect x="99.2293%" y="228" width="0.7707%" height="15" fill="rgb(254,173,49)" fg:x="3734" fg:w="29"/><text x="99.4793%" y="238.50"></text></g><g><title>close (contextlib.py:540) (29 samples, 0.77%)</title><rect x="99.2293%" y="244" width="0.7707%" height="15" fill="rgb(221,1,38)" fg:x="3734" fg:w="29"/><text x="99.4793%" y="254.50"></text></g><g><title>__exit__ (contextlib.py:517) (29 samples, 0.77%)</title><rect x="99.2293%" y="260" width="0.7707%" height="15" fill="rgb(206,124,46)" fg:x="3734" fg:w="29"/><text x="99.4793%" y="270.50"></text></g><g><title>_exit_wrapper (contextlib.py:405) (29 samples, 0.77%)</title><rect x="99.2293%" y="276" width="0.7707%" height="15" fill="rgb(249,21,11)" fg:x="3734" fg:w="29"/><text x="99.4793%" y="286.50"></text></g><g><title>cleanup (_pytest/unraisableexception.py:94) (29 samples, 0.77%)</title><rect x="99.2293%" y="292" width="0.7707%" height="15" fill="rgb(222,201,40)" fg:x="3734" fg:w="29"/><text x="99.4793%" y="302.50"></text></g><g><title>gc_collect_harder (_pytest/unraisableexception.py:33) (29 samples, 0.77%)</title><rect x="99.2293%" y="308" width="0.7707%" height="15" fill="rgb(235,61,29)" fg:x="3734" fg:w="29"/><text x="99.4793%" y="318.50"></text></g></svg></svg>
